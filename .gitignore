@@ -1,0 +1,10 @@
+# Your own time records stay on your computer. Never upload them.
+data/
+current_session.json
+work_log.json
+work_log.migrated.json
+work_log.csv
+
+# Python leftovers
+__pycache__/
+*.pyc

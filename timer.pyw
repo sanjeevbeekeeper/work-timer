@@ -6,7 +6,7 @@ import os
 import sys
 import time
 import tkinter as tk
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from tkinter import messagebox, ttk
 
@@ -20,6 +20,8 @@ STARTUP_NAME = "WorkTimer"
 ICON_DIR = Path(__file__).parent  # timer.ico / timer.png live next to this file
 IDLE_LIMIT = 5 * 60  # pause after this many seconds without keyboard or mouse
 NO_PROJECT_TEXT = "- Select the Project -"  # first item of the dropdown, always
+BAR_TRACK, BAR_EDGE = "#c3c9cf", "#8a939c"  # the grey bar
+BAR_FILL = {"running": "#2e9e4f", "paused": "#e0a800", "idle": "#6f8191"}
 
 
 def format_time(seconds):
@@ -105,7 +107,8 @@ def write_json(path, data):
 
 
 def load_projects():
-    """The saved projects: [{"id": 1, "name": "...", "archived": false}].
+    """The saved projects: [{"id": 1, "name": "...", "archived": false,
+    "duration": 30}], where duration is the daily goal in minutes (or null).
 
     Returns [] if there is no file yet; raises if the file is damaged.
     """
@@ -116,8 +119,12 @@ def load_projects():
     if not isinstance(projects, list):
         raise ValueError("projects.json should contain a list")
     for project in projects:
+        goal = project.get("duration")  # minutes; missing in older files
         if not (isinstance(project["id"], int) and isinstance(project["name"], str)
-                and isinstance(project["archived"], bool)):
+                and isinstance(project["archived"], bool)
+                and (goal is None or (isinstance(goal, int)
+                                      and not isinstance(goal, bool)
+                                      and 1 <= goal <= 1440))):
             raise ValueError("a project in projects.json is not valid")
     return projects
 
@@ -129,6 +136,44 @@ def save_projects(projects):
 
 def month_file(year, month):
     return DATA_DIR / str(year) / f"{month}.json"
+
+
+def parse_duration(text):
+    """"01:30:05" -> seconds."""
+    hours, minutes, seconds = (int(n) for n in text.split(":"))
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def parse_goal(text):
+    """Minutes typed in Settings -> a whole number, or None if left empty.
+
+    Raises ValueError for anything else (letters, decimals, 0, over a day).
+    """
+    text = text.strip()
+    if not text:
+        return None
+    if not (text.isascii() and text.isdigit()) or not 1 <= int(text) <= 1440:
+        raise ValueError(text)
+    return int(text)
+
+
+def saved_seconds_today(project_id):
+    """Time already saved today for one project, from today's month file."""
+    today = date.today()
+    try:
+        entries = json.loads(month_file(today.year, today.month)
+                             .read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    total = 0
+    for entry in entries if isinstance(entries, list) else []:
+        try:
+            if (entry["date"] == today.isoformat()
+                    and entry.get("project_id") == project_id):
+                total += parse_duration(entry["duration"])
+        except (KeyError, ValueError, TypeError, AttributeError):
+            continue  # skip an entry that can't be read
+    return total
 
 
 def migrate_old_log():
@@ -209,6 +254,9 @@ class Timer:
         self.projects = []       # [{"id", "name", "archived"}]
         self.projects_error = None
         self.project_id = None   # the chosen project, or the session's project
+        self.today = None        # the day "saved today" was last read for
+        self.today_saved = 0     # seconds already saved today for the project
+        self.state = "idle"
 
         root.title("Work Timer" if self.idle_seconds else
                    "Work Timer (no auto-pause)")
@@ -237,13 +285,23 @@ class Timer:
                         sticky="ew")
         self.combo.bind("<<ComboboxSelected>>", self.on_project_chosen)
 
-        self.label = tk.Label(root, text="-", width=8, font=("Consolas", 28))
-        self.label.grid(row=2, column=0, columnspan=2, padx=20, pady=(6, 5))
+        # Today's progress towards the project's daily goal
+        self.bar = tk.Canvas(root, height=18, width=100, highlightthickness=0)
+        self.bar.grid(row=2, column=0, columnspan=2, padx=15, pady=(12, 3),
+                      sticky="ew")
+        self.bar.bind("<Configure>", lambda event: self.show_progress())
+        texts = tk.Frame(root)
+        texts.grid(row=3, column=0, columnspan=2, padx=15, pady=(0, 12), sticky="ew")
+        texts.columnconfigure(1, weight=1)
+        self.done_text = tk.Label(texts, anchor="w", font=("Segoe UI", 10, "bold"))
+        self.done_text.grid(row=0, column=0, sticky="w")
+        self.goal_text = tk.Label(texts, anchor="e", font=("Segoe UI", 10))
+        self.goal_text.grid(row=0, column=1, sticky="e")
 
         self.start_button = tk.Button(root, text="Start", width=8, command=self.toggle)
-        self.start_button.grid(row=3, column=0, padx=5, pady=(0, 10))
+        self.start_button.grid(row=4, column=0, padx=5, pady=(0, 10))
         self.stop_button = tk.Button(root, text="Stop", width=8, command=self.stop)
-        self.stop_button.grid(row=3, column=1, padx=5, pady=(0, 10))
+        self.stop_button.grid(row=4, column=1, padx=5, pady=(0, 10))
 
         self.read_projects()
         self.recover()
@@ -272,12 +330,15 @@ class Timer:
             pass
 
     def show_status(self, state, text=None):
+        self.state = state
         look = {"running": ("RUNNING", "#2e9e4f", "white"),
                 "paused": ("PAUSED", "yellow", "black"),
                 "idle": ("IDLE", "#c8c8c8", "#444444")}[state]
         self.banner.config(text=text or look[0], bg=look[1], fg=look[2])
         self.gear.config(bg=look[1], fg=look[2], activebackground=look[1],
                          activeforeground=look[2])
+        if hasattr(self, "bar"):
+            self.show_progress()  # the bar's colour follows the state
 
     # ----- projects -----
     def read_projects(self):
@@ -315,6 +376,7 @@ class Timer:
         self.combo["values"] = [NO_PROJECT_TEXT] + [p["name"] for p in active]
         if self.started is None and self.project_id not in [p["id"] for p in active]:
             self.project_id = None  # it was archived: choose again
+        self.refresh_today()
         self.show_project()
         self.update_controls()
 
@@ -330,14 +392,60 @@ class Timer:
             self.start_button.config(
                 state="normal" if self.project_id is not None else "disabled")
             self.combo.config(state="readonly")
-        self.show_time()
+        self.show_progress()
 
-    def show_time(self):
-        # A dash instead of 00:00:00 while no project is chosen
-        if self.started is None and self.project_id is None:
-            self.label.config(text="-")
-        else:
-            self.label.config(text=format_time(self.total()))
+    def goal_minutes(self):
+        """The chosen project's daily goal in minutes, or None."""
+        return next((p.get("duration") for p in self.projects
+                     if p["id"] == self.project_id), None)
+
+    def refresh_today(self):
+        """Read again what has already been saved today for the project."""
+        self.today = date.today()
+        self.today_saved = (saved_seconds_today(self.project_id)
+                            if self.project_id is not None else 0)
+
+    def session_seconds_today(self):
+        """The part of the current session that falls on today."""
+        if self.started is None:
+            return 0
+        total = self.total()
+        if self.started.date() == date.today():
+            return total
+        if self.resumed_at is None:
+            return 0  # an older paused session belongs to the day it started
+        midnight = datetime.combine(date.today(), datetime.min.time())
+        return min(total, (datetime.now() - midnight).total_seconds())
+
+    def progress(self):
+        """(time covered, goal, how full the bar is) as shown right now."""
+        if self.project_id is None and self.started is None:
+            return "", "", 0.0
+        if self.today != date.today():  # a new day: start again from zero
+            self.refresh_today()
+        covered = self.today_saved + self.session_seconds_today()
+        minutes, seconds = divmod(int(covered), 60)
+        done = f"{minutes}:{seconds:02d}m"
+        goal = self.goal_minutes()
+        if goal is None:
+            return done, "", 0.0
+        percent = int(covered * 100 // (goal * 60))
+        if percent <= 100:  # past 100% only the time keeps going
+            done += f"  {percent}%"
+        return done, f"{goal}m", min(1.0, covered / (goal * 60))
+
+    def show_progress(self):
+        done, goal, fraction = self.progress()
+        self.done_text.config(text=done or " ")
+        self.goal_text.config(text=goal or " ")
+        bar = self.bar
+        width, height = bar.winfo_width(), bar.winfo_height()
+        bar.delete("all")
+        bar.create_rectangle(0, 0, width - 1, height - 1, fill=BAR_TRACK,
+                             outline=BAR_EDGE)
+        if fraction > 0:
+            bar.create_rectangle(1, 1, 1 + int((width - 3) * fraction), height - 2,
+                                 fill=BAR_FILL[self.state], outline="")
 
     def select_project(self, project_id):
         """Choose a project, or None to go back to "- Select the Project -"."""
@@ -345,6 +453,7 @@ class Timer:
                 project_id is None
                 or project_id in [p["id"] for p in self.active_projects()]):
             self.project_id = project_id
+            self.refresh_today()
             self.show_project()
             self.update_controls()
 
@@ -371,12 +480,21 @@ class Timer:
         return True
 
     def submit_project(self):
-        """The Add button, or Save while editing a name."""
+        """The Add button, or Save while editing a project."""
         name = self.name_var.get().strip()
         window = self.settings_window
         if not name:
             messagebox.showwarning("Project name", "Type a project name first.",
                                    parent=window)
+            return
+        try:
+            duration = parse_goal(self.duration_var.get())
+        except ValueError:
+            messagebox.showwarning(
+                "Duration",
+                "Type the duration as a whole number of minutes, from 1 to 1440.\n"
+                "For example 30 is half an hour and 60 is one hour.\n"
+                "Leave it empty for no daily goal.", parent=window)
             return
         if any(p["name"].lower() == name.lower() and p["id"] != self.edit_id
                for p in self.projects):
@@ -387,11 +505,13 @@ class Timer:
         projects = [dict(p) for p in self.projects]
         if self.edit_id is None:
             new_id = max((p["id"] for p in projects), default=0) + 1
-            projects.append({"id": new_id, "name": name, "archived": False})
-        else:  # the id stays the same, only the name changes
+            projects.append({"id": new_id, "name": name, "archived": False,
+                             "duration": duration})
+        else:  # the id stays the same, only the name and duration change
             for project in projects:
                 if project["id"] == self.edit_id:
                     project["name"] = name
+                    project["duration"] = duration
         if self.commit_projects(projects):
             self.cancel_edit()
             self.name_entry.focus_set()
@@ -399,6 +519,7 @@ class Timer:
     def start_edit(self, project):
         self.edit_id = project["id"]
         self.name_var.set(project["name"])
+        self.duration_var.set(str(project.get("duration") or ""))
         self.add_button.config(text="Save")
         self.cancel_button.grid()
         self.name_entry.focus_set()
@@ -407,6 +528,7 @@ class Timer:
     def cancel_edit(self):
         self.edit_id = None
         self.name_var.set("")
+        self.duration_var.set("")
         self.add_button.config(text="Add")
         self.cancel_button.grid_remove()
 
@@ -432,32 +554,44 @@ class Timer:
         archived = project["archived"]
         colour = "#888888" if archived else "black"
         name = project["name"] + ("  (archived)" if archived else "")
+        goal = project.get("duration")
         tk.Label(parent, text=str(project["id"]), width=3, anchor="e",
                  fg=colour).grid(row=row, column=0)
-        tk.Label(parent, text=name, width=24, anchor="w", fg=colour).grid(
+        tk.Label(parent, text=name, width=22, anchor="w", fg=colour).grid(
             row=row, column=1, padx=5)
+        tk.Label(parent, text=f"{goal} min" if goal else "not set", width=8,
+                 anchor="e", fg="#888888" if archived or not goal else "black").grid(
+            row=row, column=2, padx=(0, 8))
         tk.Button(parent, text="Edit", width=6,
                   command=lambda: self.start_edit(project)).grid(
-            row=row, column=2, pady=1)
+            row=row, column=3, pady=1)
         tk.Button(parent, text="Restore" if archived else "Archive", width=8,
                   command=lambda: self.set_archived(
                       project["id"], not project["archived"])).grid(
-            row=row, column=3, padx=(4, 0), pady=1)
+            row=row, column=4, padx=(4, 0), pady=1)
 
     def build_project_form(self, box):
         form = tk.Frame(box)
-        form.grid(row=0, column=0, sticky="ew")
+        form.grid(row=0, column=0, sticky="w")
         self.name_var = tk.StringVar()
-        self.name_entry = tk.Entry(form, textvariable=self.name_var, width=26)
-        self.name_entry.grid(row=0, column=0, padx=(0, 5))
-        self.name_entry.bind("<Return>", lambda event: self.submit_project())
+        self.duration_var = tk.StringVar()
+        tk.Label(form, text="Project name", anchor="w").grid(
+            row=0, column=0, sticky="w")
+        tk.Label(form, text="Duration (min)", anchor="w").grid(
+            row=0, column=1, sticky="w", padx=(5, 0))
+        self.name_entry = tk.Entry(form, textvariable=self.name_var, width=24)
+        self.name_entry.grid(row=1, column=0, padx=(0, 5))
+        self.duration_entry = tk.Entry(form, textvariable=self.duration_var, width=8)
+        self.duration_entry.grid(row=1, column=1, padx=(5, 8))
+        for entry in (self.name_entry, self.duration_entry):
+            entry.bind("<Return>", lambda event: self.submit_project())
         self.add_button = tk.Button(form, text="Add", width=6,
                                     command=self.submit_project)
-        self.add_button.grid(row=0, column=1)
+        self.add_button.grid(row=1, column=2)
         self.cancel_button = tk.Button(form, text="Cancel", width=6,
                                        command=self.cancel_edit)
-        self.cancel_button.grid(row=0, column=2, padx=(5, 0))
-        self.cancel_button.grid_remove()  # only while editing a name
+        self.cancel_button.grid(row=1, column=3, padx=(5, 0))
+        self.cancel_button.grid_remove()  # only while editing
 
         holder = tk.Frame(box)
         holder.grid(row=1, column=0, pady=(8, 0))
@@ -467,11 +601,18 @@ class Timer:
         probe.update_idletasks()
         width = probe.winfo_reqwidth()
         probe.destroy()
+        header = tk.Frame(holder)
+        header.grid(row=0, column=0, sticky="w")
+        for column, (text, chars, anchor, pad) in enumerate((
+                ("#", 3, "e", 0), ("Project", 22, "w", 5), ("Duration", 8, "e", 0))):
+            tk.Label(header, text=text, width=chars, anchor=anchor, fg="#666666",
+                     font=("Segoe UI", 9, "bold")).grid(
+                row=0, column=column, padx=(pad, pad if column != 2 else 8))
         canvas = tk.Canvas(holder, width=width, height=150, highlightthickness=0)
         scrollbar = tk.Scrollbar(holder, orient="vertical", command=canvas.yview)
         canvas.configure(yscrollcommand=scrollbar.set)
-        canvas.grid(row=0, column=0)
-        scrollbar.grid(row=0, column=1, sticky="ns")
+        canvas.grid(row=1, column=0)
+        scrollbar.grid(row=1, column=1, sticky="ns")
         self.project_list = tk.Frame(canvas)
         canvas.create_window((0, 0), window=self.project_list, anchor="nw")
         self.project_list.bind(
@@ -622,7 +763,6 @@ class Timer:
         self.open_pause = None
         self.start_button.config(text="Start")
         self.show_status("idle")
-        self.label.config(text="00:00:00")
         self.project_id = None  # back to "- Select the Project -", Start disabled
         self.refresh_projects()
         return True
@@ -710,7 +850,7 @@ class Timer:
         if (self.resumed_at is not None
                 and time.monotonic() - self.last_autosave >= AUTOSAVE_EVERY):
             self.autosave()
-        self.show_time()
+        self.show_progress()
         self.root.after(200, self.tick)
 
     def close(self):
